@@ -340,6 +340,93 @@ void fp8_a8_quantize_bf16(const std::uint16_t* x, int k, int tokens, std::uint8_
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
 }
 
+
+#if BASALT_CUDA_CC < 89
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+
+namespace {
+
+__device__ __forceinline__ float dot_e4m3_vec(const std::uint8_t* __restrict__ xp,
+                                              const std::uint8_t* __restrict__ wp,
+                                              int k, int lane) {
+    float acc = 0.0f;
+    const int k16 = k >> 4;
+    const uint4* xv = reinterpret_cast<const uint4*>(xp);
+    const uint4* wv = reinterpret_cast<const uint4*>(wp);
+    for (int i = lane; i < k16; i += 32) {
+        const uint4 a = xv[i];
+        const uint4 b = wv[i];
+        const std::uint8_t* ab = reinterpret_cast<const std::uint8_t*>(&a);
+        const std::uint8_t* bb = reinterpret_cast<const std::uint8_t*>(&b);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const float fa = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&ab[j]));
+            const float fb = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&bb[j]));
+            acc = fmaf(fa, fb, acc);
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    return acc;
+}
+
+template <int Mode>
+__global__ void fp8_a8_gemm_ampere_kernel(Fp8A8Gemm g, void* out, const float* beta, const float* routed) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    const int tok = blockIdx.y;
+    const int out_rows = (Mode == 2) ? (g.rows >> 1) : g.rows;
+    if (tok >= g.tokens || row >= out_rows) return;
+
+    const std::uint8_t* xp = g.x + (std::size_t)tok * g.k;
+    const float xs = g.x_scales[tok];
+
+    if constexpr (Mode == 2) {
+        const int r_up = row + out_rows;
+        const float dot_g = dot_e4m3_vec(xp, g.w + (std::size_t)row * g.k, g.k, lane);
+        const float dot_u = dot_e4m3_vec(xp, g.w + (std::size_t)r_up * g.k, g.k, lane);
+        if (lane == 0) {
+            const float wg = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&g.w_scales[row]));
+            const float wu = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&g.w_scales[r_up]));
+            const float gv = dot_g * xs * wg;
+            const float uv = dot_u * xs * wu;
+            const float silu = gv / (1.0f + expf(-gv));
+            reinterpret_cast<__nv_bfloat16*>(out)[(std::size_t)tok * out_rows + row] = __float2bfloat16(silu * uv);
+        }
+    } else {
+        const float dot = dot_e4m3_vec(xp, g.w + (std::size_t)row * g.k, g.k, lane);
+        if (lane == 0) {
+            const float ws = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&g.w_scales[row]));
+            const float val = dot * xs * ws;
+            const std::size_t idx = (std::size_t)tok * g.rows + row;
+            if constexpr (Mode == 0) {
+                reinterpret_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16(val);
+            } else if constexpr (Mode == 1) {
+                reinterpret_cast<float*>(out)[idx] = val;
+            } else if constexpr (Mode == 3) {
+                const float base = routed ? routed[idx] : 0.0f;
+                reinterpret_cast<float*>(out)[idx] = base + beta[tok] * val;
+            }
+        }
+    }
+}
+
+template <int Mode>
+void launch_ampere_fp8_gemm(const Fp8A8Gemm& g, void* out, void* stream,
+                            const float* beta = nullptr, const float* routed = nullptr) {
+    if (g.tokens <= 0 || g.rows <= 0) return;
+    const int out_rows = (Mode == 2) ? (g.rows >> 1) : g.rows;
+    const dim3 grid((out_rows + 3) / 4, g.tokens);
+    fp8_a8_gemm_ampere_kernel<Mode><<<grid, 128, 0, (cudaStream_t)stream>>>(g, out, beta, routed);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace
+#endif
+
 void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
     fp8_a8_quantize_kernel<float, 256><<<tokens, 256, 0, (cudaStream_t) stream>>>(x, k, codes, scales);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
@@ -352,9 +439,7 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
 #elif BASALT_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::BF16>(g, y, (cudaStream_t) stream);
 #else
-    (void) g; (void) y; (void) stream;
-    basalt::log::error("basalt", "fp8_a8_gemm requires sm_89 or higher");
-    std::abort();
+    launch_ampere_fp8_gemm<0>(g, y, stream);
 #endif
 }
 
@@ -365,9 +450,7 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
 #elif BASALT_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::F32>(g, y, (cudaStream_t) stream);
 #else
-    (void) g; (void) y; (void) stream;
-    basalt::log::error("basalt", "fp8_a8_gemm requires sm_89 or higher");
-    std::abort();
+    launch_ampere_fp8_gemm<1>(g, y, stream);
 #endif
 }
 
@@ -397,9 +480,7 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
 #elif BASALT_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::SwiGlu>(g, y, (cudaStream_t) stream_);
 #else
-    (void) g; (void) y; (void) stream_;
-    basalt::log::error("basalt", "fp8_a8_gemm requires sm_89 or higher");
-    std::abort();
+    launch_ampere_fp8_gemm<2>(g, y, stream_);
 #endif
 }
 
@@ -422,9 +503,7 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
 #elif BASALT_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::SharedDown>(g, y, (cudaStream_t) stream_, beta, routed);
 #else
-    (void) g; (void) y; (void) stream_; (void) beta; (void) routed;
-    basalt::log::error("basalt", "fp8_a8_gemm requires sm_89 or higher");
-    std::abort();
+    launch_ampere_fp8_gemm<3>(g, y, stream_, beta, routed);
 #endif
 }
 
