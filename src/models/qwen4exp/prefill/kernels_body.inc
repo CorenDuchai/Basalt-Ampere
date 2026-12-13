@@ -1072,60 +1072,11 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
     gr_up_mix_q_t<false>(lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
 }
 #if BASALT_CUDA_CC < 89
-__global__ void gr_up_mix_f8_ampere_kernel(const uint8_t* __restrict__ lq, const float* __restrict__ ls,
-                                           const uint8_t* __restrict__ wq, const uint16_t* __restrict__ ws,
-                                           const uint16_t* __restrict__ R, const float* __restrict__ rs,
-                                           const float* __restrict__ w_norm, float* __restrict__ mixed,
-                                           uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int d = (int)blockIdx.x * 4 + warp;
-    const int64_t t = (int64_t)blockIdx.y;
-    if (t >= T || d >= N) return;
-
-    const uint4* xv = reinterpret_cast<const uint4*>(lq + t * LR);
-    constexpr int K16 = LR >> 4;
-    const float sa = ls[t];
-    float s = 0.0f;
-
-#pragma unroll
-    for (int c = 0; c < HC; ++c) {
-        const int64_t row = (int64_t)c * N + d;
-        const uint4* wv = reinterpret_cast<const uint4*>(wq + row * LR);
-        float acc = 0.0f;
-        for (int i = lane; i < K16; i += 32) {
-            const uint4 a = xv[i];
-            const uint4 b = wv[i];
-            const uint8_t* ab = reinterpret_cast<const uint8_t*>(&a);
-            const uint8_t* bb = reinterpret_cast<const uint8_t*>(&b);
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const float fa = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&ab[j]));
-                const float fb = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&bb[j]));
-                acc = fmaf(fa, fb, acc);
-            }
-        }
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            acc += __shfl_down_sync(0xffffffffu, acc, off);
-
-        if (lane == 0) {
-            const float sw = __uint_as_float((uint32_t)ws[row] << 16);
-            const float g = acc * sa * sw;
-            const float rv = __uint_as_float((uint32_t)R[t * D + row] << 16);
-            const float x = rv * rs[t * HC + c] * w_norm[row];
-            s = fmaf(x, sigm(g), s);
-        }
-    }
-
-    if (lane == 0) {
-        s /= (float)HC;
-        const int64_t idx = t * N + d;
-        if (mixed) mixed[idx] = s;
-        if (mixed16) mixed16[idx] = bf(s);
-        if (mixed_h) mixed_h[idx] = hf(s);
-    }
-}
+// The tiled kernel: the weight tile is staged once per block and reused across the block's tokens, so each
+// weight element is converted once per block instead of once per token (the sm_86 fallback has no hardware
+// E4M3 -> float conversion, so the conversion dominated the kernel).  The kernel and the GEMV one it replaces
+// live in include/basalt/kernels/fp8_ampere/gr_up_mix.cuh (included at the top of this file, outside the
+// namespace: it opens its own).
 #endif
 
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
@@ -1138,8 +1089,8 @@ void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, co
     const cudaStream_t s = (cudaStream_t) stream;
     gr_silu_q_kernel<true><<<(unsigned) ((T + 7) / 8), 256, 0, s>>>(lo, (int8_t*) lq, ls, T);
     check("gr_silu_q_f8_ampere");
-    const dim3 grid((N + 3) / 4, (unsigned) T);
-    gr_up_mix_f8_ampere_kernel<<<grid, 128, 0, s>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    basalt::kernels::fp8_ampere::launch_gr_up_mix_f8_ampere_tiled<N, HC, LR, D>(lq, ls, wq, ws, R, rs, w_norm, mixed,
+                                                                                mixed16, mixed_h, T, s);
     check("gr_up_mix_f8_ampere");
 #endif
 }
