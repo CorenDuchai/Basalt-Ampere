@@ -88,5 +88,25 @@ use either changed kernel (`gr_up_mix_f8` appears only under `src/models/qwen4ex
 
 ## Quality
 
-See `quality.md` in this folder: the full quality suite against the BF16 reference, for both builds, in
-A-B-B-A order.
+The full quality suite against the published BF16 reference for this exact model
+(`jesdga/basalt-quality-v2`, `qwen4-35b-a3b/ref_qwen4_35b_assistant.safetensors`, SHA-256 verified
+against the dataset's published checksum): **201448 scored positions over 410 conversations**, for both
+builds, in A-B-B-A order.
+
+| | mean KLD | same top-1 | PPL ratio |
+| --- | --- | --- | --- |
+| baseline | 0.070990 (mean of two runs) | 93.67 % | 1.045853 |
+| candidate | 0.070580 (mean of two runs) | 93.72 % | 1.045790 |
+
+Paired, over the same positions, the difference between the builds is **not separable from the
+engine's own run-to-run variation**:
+
+| comparison | KLD difference (paired) |
+| --- | --- |
+| control: baseline against itself | -0.000076 +- 0.000356 |
+| control: candidate against itself | +0.000352 +- 0.000309 |
+| change: baseline against candidate (sample 1) | +0.000196 +- 0.000339 |
+| change: baseline against candidate (sample 2) | +0.000548 +- 0.000321 |
+
+The full procedure, the per-run numbers, the exact commands and the raw output are in
+[quality.md](quality.md).
