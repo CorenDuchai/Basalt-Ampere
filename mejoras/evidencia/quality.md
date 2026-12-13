@@ -104,11 +104,13 @@ The four runs' logs and the four scorer's outputs are kept next to this file:
 
 | file | what |
 | --- | --- |
-| `quality_run_A_base_1.log` .. `quality_run_B_tiled_2.log` | the engine's log of each run, with its summary |
+| `quality_run_A_base_1.txt` .. `quality_run_B_tiled_2.txt` | the engine's log of each run, with its summary |
 | `quality_control_baseline.txt` | the scorer's output, baseline against itself |
 | `quality_control_tiled.txt` | the scorer's output, candidate against itself |
 | `quality_cambio_muestra1.txt` | the scorer's output, baseline against candidate (first sample) |
 | `quality_cambio_muestra2.txt` | the scorer's output, baseline against candidate (second sample) |
+
+(The logs are named `.txt` because the repository's `.gitignore` excludes `*.log`.)
 
 The per-position rows of each run (201448 rows, ~860 MB each) are not in the repository; they can be
 regenerated with the command above.
