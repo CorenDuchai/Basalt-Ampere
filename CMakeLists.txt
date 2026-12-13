@@ -3112,5 +3112,26 @@ if(BUILD_TESTING)
     basalt_cpu_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
 
-
+  # Ampere (sm_86) has no FP8 tensor cores, no block-scaled MMA and no FP4 TMA.  The tests that cover
+  # those paths skip themselves on an older card (they detect the compute capability and exit 77 with
+  # the reason), so ctest has to read 77 as "skipped" and not as "failed": SKIP_RETURN_CODE 77 is what
+  # the other arch-limited tests in this file already use.
+  if(BASALT_CUDA_CC EQUAL 86)
+    set(_sm86_unsupported_gpu_tests
+      gqa_attn_parity            # the decode kernel's bits against hashes frozen on Ada
+      gqa_window_parity          # the same, for the window attention
+      prefill_width_test         # needs a cuBLASLt algorithm valid at every width
+      fp8_gemm_test              # "prefill fp8 requires sm_89 or higher"
+      bf16_chunk_test            # the same prefill fp8 path
+      moe_mxfp8_test             # "prefill mxfp8 requires sm_120+ block-scaled MMA"
+      qwen4_mx8_prefill_parity   # the same prefill mxfp8 path
+      prefill_fp4_test           # "prefill fp4: run_batch requires sm_100+"
+    )
+    foreach(_t IN LISTS _sm86_unsupported_gpu_tests)
+      if(TEST ${_t})
+        set_tests_properties(${_t} PROPERTIES SKIP_RETURN_CODE 77)
+      endif()
+    endforeach()
+    message(STATUS "basalt: sm_86 skips ${_sm86_unsupported_gpu_tests} (no FP8/MXFP8/FP4 tensor cores)")
+  endif()
 endif()
